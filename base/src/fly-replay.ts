@@ -570,6 +570,34 @@ function getBounceHopCount(req: Request): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
 }
 
+/** Max characters of the inbound `fly-replay-cache-status` value that are logged. */
+const CACHE_STATUS_LOG_MAX_CHARS = 32;
+
+/** Max characters of the (client-controlled) Host value that are logged: the DNS name limit. */
+const HOSTNAME_LOG_MAX_CHARS = 253;
+
+/**
+ * Make a client-controlled value safe to log on one line: replace every
+ * character outside printable ASCII (including CR/LF, so a hostile client
+ * cannot forge a log line) with `?`, then cap the length.
+ */
+function sanitizeForLog(value: string, maxChars: number): string {
+  return value.replace(/[^\x20-\x7e]/g, '?').slice(0, maxChars);
+}
+
+/**
+ * Read the inbound `fly-replay-cache-status` header (set by the Fly proxy on a
+ * request it routed from its replay cache, e.g. `hit`), sanitized and truncated
+ * so a hostile client cannot flood or forge logs. Returns undefined when absent
+ * or empty.
+ */
+function getReplayCacheStatus(req: Request): string | undefined {
+  const header = req.headers['fly-replay-cache-status'];
+  const value = Array.isArray(header) ? header[0] : header;
+  if (!value) return undefined;
+  return sanitizeForLog(value, CACHE_STATUS_LOG_MAX_CHARS);
+}
+
 /**
  * Respond to a transient routing-lookup failure (FETCH_ERROR) with a capped
  * `fly-replay: elsewhere=true` bounce, or a 503 once the request has already
@@ -615,6 +643,17 @@ export function flyReplayMiddleware(
   if (!hostname) {
     next();
     return;
+  }
+
+  // Make the Fly proxy's replay-cache decision observable: `flyctl logs` shows
+  // only what this process prints, so log the inbound cache-status value (and
+  // the hostname) before any shortcut below. Value and hostname only — never the
+  // path, querystring, or other headers (see the debug-log note further down).
+  const cacheStatus = getReplayCacheStatus(req);
+  if (cacheStatus !== undefined) {
+    console.debug(
+      `[fly-replay] cache-status=${cacheStatus} for ${sanitizeForLog(hostname, HOSTNAME_LOG_MAX_CHARS)}`,
+    );
   }
 
   // Request is for this machine's own subdomain — no replay needed.
